@@ -1,0 +1,283 @@
+# -*- coding: utf-8 -*-
+"""Dual-line palletizing (Peanut + Cashew), RoboDK Python API.
+Single-anchor grid calculation using R1C1 (Peanut) and Cas_R1C2 (Cashew).
+Fixes:
+1. Prevents upside-down placement: applies transl on the anchor tool frame.
+2. Prevents arm stretch: steps rows along -Y.
+3. Stacks layers above each other: layer Z offset is applied in the pallet frame.
+4. Safer placement motion to avoid TargetReachError.
+"""
+import math
+from robodk.robolink import *
+from robodk.robomath import *
+PICK_DOWN = 0.0
+# ======================= CONFIG =======================
+ROBOT, TOOL, HOME = "Robot", "Robot_Gripper", "Home"
+REF_NAME = "World_Frame"
+ORIGIN_MODE = "corner"
+LAYERS = 3
+CLEAR_Z = 60.0                             # Clearance height above slot (mm)
+CONV_START = -500.0
+INITIAL_SPAWN, REFILL_BELOW, REFILL_COUNT = 6, 3, 3
+SPEED_LIN, SPEED_JOINT = 500, 70
+
+LINES = {
+    "peanut": dict(conv="Peanut_conveyor", mframe="Peanut_Moving_Frame",
+                   belt_start="Start_pos_Peanut_conveyor", belt_pick="Pick_pos_Peanut_conveyor",
+                   pick="Pick_Peanut", approach="Pick_Peanut_Approach",
+                   pallet="Peanut_Pallet_Frame", anchor="R1C1",
+                   master="Box_Peanut_Master", prefix="PB_",
+                   size=(300.0, 200.0, 105.0), rows=3, cols=4, gap=8.0, pitch=250.0),
+    "cashew": dict(conv="Cashew_conveyor", mframe="Cashew_Moving_Frame",
+                   belt_start="Start_pos_Cashew_Conveyor", belt_pick="Pickup_pos_Cashew_Conveyor",
+                   pick="Pick_Cashew", approach="Pick_Cashew_Approach",
+                   pallet="Cashew_Pallet_Frame", anchor="Cas_R1C2",
+                   master="Box_Cashew_Master", prefix="CB_",
+                   size=(400.0, 400.0, 400.0), rows=4, cols=3, gap=6.0, pitch=450.0),
+}
+RDK = Robolink()
+
+# ======================= STATION LOOKUP =======================
+def get(name, t, miss):
+    it = RDK.Item(name, t)
+    if not it.Valid():
+        miss.append("%s (type %d)" % (name, t))
+    return it
+
+def load():
+    miss, S = [], {}
+    S["robot"] = get(ROBOT, ITEM_TYPE_ROBOT, miss)
+    S["tool"] = get(TOOL, ITEM_TYPE_TOOL, miss)
+    S["home"] = get(HOME, ITEM_TYPE_TARGET, miss)
+    S["ref"] = get(REF_NAME, ITEM_TYPE_FRAME, miss)
+    for k, c in LINES.items():
+        S[k] = dict(
+            conv=get(c["conv"], ITEM_TYPE_ROBOT, miss),
+            mframe=get(c["mframe"], ITEM_TYPE_FRAME, miss),
+            belt_start=get(c["belt_start"], ITEM_TYPE_TARGET, miss),
+            belt_pick=get(c["belt_pick"], ITEM_TYPE_TARGET, miss),
+            pick=get(c["pick"], ITEM_TYPE_TARGET, miss),
+            approach=get(c["approach"], ITEM_TYPE_TARGET, miss),
+            pallet=get(c["pallet"], ITEM_TYPE_FRAME, miss),
+            anchor=get(c["anchor"], ITEM_TYPE_TARGET, miss),
+            master=get(c["master"], ITEM_TYPE_OBJECT, miss))
+    if miss:
+        msg = "Missing items:\n - " + "\n - ".join(miss)
+        RDK.ShowMessage(msg, False)
+        raise SystemExit(msg)
+    return S
+
+def first(x):
+    return x.list()[0] if hasattr(x, "list") else x[0]
+
+def rel(S, P):
+    return S["ref"].PoseAbs().inv() * P
+
+# ======================= PRODUCT LINE =======================
+class Line:
+    def __init__(s, k, S):
+        s.k, s.c, s.d = k, LINES[k], S[k]
+        s.rows, s.cols = s.c["rows"], s.c["cols"]
+        s.boxes_per_layer = s.rows * s.cols
+        s.total = s.boxes_per_layer * LAYERS
+        s.gap, s.pitch = s.c["gap"], s.c["pitch"]
+        s.queue, s.spawned, s.placed = [], 0, 0
+        s.d["master"].setVisible(False)
+
+        L, W, H = s.c["size"]
+        s.g = (L / 2.0, W / 2.0, H) if ORIGIN_MODE == "corner" else (0.0, 0.0, H)
+        s.pick_xyz = s.d["pick"].PoseAbs().Pos()
+        a = s.d["belt_start"].PoseAbs().Pos()
+        b = s.d["belt_pick"].PoseAbs().Pos()
+        n = math.sqrt(sum((b[i] - a[i]) ** 2 for i in range(3)))
+        s.t = [(b[i] - a[i]) / n for i in range(3)]
+
+        try:
+            lim = s.d["conv"].JointLimits()
+            s.lo, s.hi = first(lim[0]), first(lim[1])
+        except Exception:
+            s.lo, s.hi = -5000.0, 5000.0
+        s.j0 = max(s.lo, min(CONV_START, s.hi))
+        s._calibrate()
+
+    def _calibrate(s):
+        conv, mf = s.d["conv"], s.d["mframe"]
+        step = s.pitch if s.j0 + s.pitch <= s.hi else -s.pitch
+        conv.setJoints([s.j0]);        p0 = mf.PoseAbs().Pos()
+        conv.setJoints([s.j0 + step]); p1 = mf.PoseAbs().Pos()
+        conv.setJoints([s.j0])
+        v = [p1[i] - p0[i] for i in range(3)]
+        toward = sum(v[i] * s.t[i] for i in range(3)) > 0
+        s.sign = (1 if toward else -1) * (1 if step > 0 else -1)
+        s.j = s.j0
+
+    def box_origin(s, tcp):
+        return transl(tcp[0] - s.g[0], tcp[1] - s.g[1], tcp[2] - s.g[2])
+
+    def spawn(s, n):
+        n = min(n, s.total - s.spawned)
+        for _ in range(n):
+            slot = len(s.queue)
+            tcp = [s.pick_xyz[i] - slot * s.pitch * s.t[i] for i in range(3)]
+            s.d["master"].Copy()
+            box = RDK.Paste(s.d["mframe"])
+            box.setVisible(True)
+            box.setName("%s%d" % (s.c["prefix"], s.spawned))
+            box.setPoseAbs(s.box_origin(tcp))
+            s.queue.append(box)
+            s.spawned += 1
+
+    def _rewind(s):
+        poses = [b.PoseAbs() for b in s.queue]
+        s.d["conv"].setJoints([s.j0])
+        s.j = s.j0
+        for b, p in zip(s.queue, poses):
+            b.setPoseAbs(p)
+
+    def index(s):
+        s.queue.pop(0)
+        step = s.sign * s.pitch
+        if not (s.lo <= s.j + step <= s.hi):
+            s._rewind()
+        s.j += step
+        s.d["conv"].MoveJ([s.j])
+        if len(s.queue) < REFILL_BELOW and s.spawned < s.total:
+            s.spawn(REFILL_COUNT)
+
+    def slot_target(s, i=None):
+        """Calculates grid pose from the single anchor.
+        - Steps columns along +X (dx)
+        - Steps rows along -Y (-dy) to prevent robot stretching
+        - Applies layer height in the pallet frame so boxes stack above each other
+        """
+        i = s.placed if i is None else i
+        L, W, H = s.c["size"]
+        layer, r = divmod(i, s.boxes_per_layer)
+        row, col = divmod(r, s.cols)
+
+        # Horizontal grid steps relative to the anchor
+        dx = col * (L + s.gap)
+        dy = -1.0 * row * (W + s.gap)
+
+        # Layer height in pallet-frame coordinates
+        dz = layer * H
+
+        anchor = s.d["anchor"]
+        pallet_frame = s.d["pallet"]
+        anchor_rel_pallet = anchor.Pose()
+
+        # 1. Horizontal position on the current layer
+        placed_on_layer = anchor_rel_pallet * transl(dx, dy, 0.0)
+
+        # 2. Lift the whole layer upward in the pallet frame
+        placed_in_pallet = transl(0.0, 0.0, dz) * placed_on_layer
+
+        world_placed_pose = pallet_frame.PoseAbs() * placed_in_pallet
+        return world_placed_pose
+
+    def done(s):
+        return s.placed >= s.total
+
+# ======================= MOTIONS =======================
+def go_home(S):
+    S["robot"].MoveJ(S["home"])
+
+def mvj(r, tgt):
+    try:
+        r.MoveJ(tgt)
+    except Exception:
+        r.MoveJ(tgt.Joints().list())
+
+def mvl(r, tgt):
+    try:
+        r.MoveL(tgt)
+    except Exception:
+        r.MoveL(tgt.Joints().list())
+
+def pick(S, ln):
+    r = S["robot"]
+    mvj(r, ln.d["approach"])
+
+    # Go down a little further than the Pick target (world -Z)
+    P_pick_low = rel(S, transl(0, 0, -PICK_DOWN) * ln.d["pick"].PoseAbs())
+    try:
+        r.MoveL(P_pick_low)
+    except Exception:
+        mvl(r, ln.d["pick"])             # fallback: original pick target
+
+    box = ln.queue[0]
+    box.setPoseAbs(ln.box_origin(ln.pick_xyz))
+    box.setParentStatic(S["tool"])
+    mvl(r, ln.d["approach"])
+    return box
+
+def place(S, ln, box):
+    r = S["robot"]
+    P_abs = ln.slot_target()
+
+    # Final placement target, expressed relative to World_Frame
+    P_rel = rel(S, P_abs)
+
+    # Approach target: 60 mm above the slot in world +Z
+    APPROACH_Z = 60.0
+    P_above_rel = rel(S, transl(0, 0, APPROACH_Z) * P_abs)
+
+    # 1. Move above the slot
+    try:
+        r.MoveJ(P_above_rel)
+    except TargetReachError:
+        try:
+            r.MoveL(P_above_rel)
+        except TargetReachError:
+            # Last fallback: move directly toward the placement target
+            r.MoveJ(P_rel)
+
+    # 2. Linear plunge to place the box
+    r.MoveL(P_rel)
+
+    box.setParentStatic(ln.d["pallet"])
+    box.setPoseAbs(ln.box_origin(P_abs.Pos()))
+
+    # 3. Lift straight up
+    try:
+        r.MoveL(P_above_rel)
+    except TargetReachError:
+        r.MoveJ(P_above_rel)
+
+    ln.placed += 1
+
+def cycle(S, ln):
+    box = pick(S, ln)
+    ln.index()
+    place(S, ln, box)
+    mvj(S["robot"], ln.d["approach"])
+
+# ======================= MAIN =======================
+def main():
+    S = load()
+    for it in RDK.ItemList(ITEM_TYPE_OBJECT):
+        if it.Name().startswith(("PB_", "CB_")):
+            it.Delete()
+    old = RDK.Item("Box_Peanut_1", ITEM_TYPE_OBJECT)
+    if old.Valid():
+        old.setVisible(False)
+
+    r = S["robot"]
+    r.setPoseFrame(S["ref"])
+    r.setSpeed(SPEED_LIN, SPEED_JOINT)
+
+    lines = {k: Line(k, S) for k in LINES}
+    for ln in lines.values():
+        ln.spawn(INITIAL_SPAWN)
+    
+    go_home(S)
+
+    while not all(l.done() for l in lines.values()):
+        for k in ("peanut", "cashew"):
+            if not lines[k].done():
+                cycle(S, lines[k])
+                
+    go_home(S)
+    RDK.ShowMessage("Palletizing complete.", False)
+
+main()
