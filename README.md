@@ -25,4 +25,3 @@ This repository/project contains the system design, simulation, programming, and
 - **Virtual Cell & Equipment:** Industrial robot selection, End-of-Arm Tooling (EOAT) selection, conveyor selection, pallet pattern design, and safety guarding within a $5\text{ m} \times 5\text{ m} \times 6\text{ m}$ cell.
 - **Simulation & Programming:** Dual-line pick-and-place and palletizing sequences, frame/target definitions, approach/retract and transfer motions, and collision-free trajectory validation.
 - **System Performance & Expansion:** Cycle time study (box detection, robot pick, lift/retraction, transfer motion, place operation, return motion), 8-hour shift throughput and utilization calculations, and a third product line expansion assessment.
-- **Deliverables & Documentation:** Project package, program listing PDF, narrated demonstration video ($\le 5\text{ minutes}$), and project report covering sections 1–11.
