@@ -10,7 +10,7 @@
 - **Module Code:** PDE4431
 - **Institution:** Middlesex University Dubai
 - **Term:** Fall 2026
-- **Simulation / Programming Environment:** RoboDK / EPSON RC+ (as configured for the cell)
+- **Simulation / Programming Environment:** RoboDK 
 - **Application:** Dual-Line Automated Robotic Palletizing (Peanut & Cashew Nut Cartons)
 
 ### Coursework Overview
